@@ -1,0 +1,18 @@
+{
+  "name": "İkimiz — Çiftler İçin Özel Alan",
+  "short_name": "İkimiz",
+  "description": "Günlük sorular, ortak tuval, anı haritası, mini oyunlar ve canlı ruh hali paylaşımı.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FBF6F0",
+  "theme_color": "#6E4A8E",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
