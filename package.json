@@ -1,0 +1,12 @@
+{
+  "name": "ikimiz",
+  "version": "1.0.0",
+  "description": "İkimiz — çiftler için gerçek zamanlı özel alan (PWA + Node.js WebSocket, bağımlılıksız)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
