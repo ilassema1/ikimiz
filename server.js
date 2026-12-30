@@ -35,11 +35,49 @@ const MIME = {
   '.woff2': 'font/woff2',
 };
 
-// ─── Persistent JSON Store ────────────────────────────────────────────────────
+// ─── Persistent Store (Local JSON + Optional Upstash Redis REST) ──────────────
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const HAS_REMOTE_DB = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+const STORE_KEY = 'ikimiz:store:v1';
+
 let store = { rooms: {} };
 let saveTimer = null;
+let saveInFlight = Promise.resolve();
 
-function loadStore() {
+async function redisCmd(command, ...args) {
+  const res = await fetch(UPSTASH_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${UPSTASH_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify([command, ...args]),
+  });
+  if (!res.ok) throw new Error(`Upstash HTTP ${res.status}`);
+  const data = await res.json();
+  if (data.error) throw new Error(data.error);
+  return data.result;
+}
+
+async function loadStore() {
+  if (HAS_REMOTE_DB) {
+    try {
+      const raw = await redisCmd('GET', STORE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.rooms === 'object') {
+          store = parsed;
+          console.log(`[store] Upstash Redis'ten yüklendi (${Object.keys(store.rooms).length} oda).`);
+          return;
+        }
+      }
+      console.log('[store] Upstash Redis boş, yeni veritabanı başlatılıyor.');
+      return;
+    } catch (err) {
+      console.error('[store] Upstash yükleme hatası, yerel dosyaya dönülüyor:', err.message);
+    }
+  }
   try {
     if (fs.existsSync(STORE_PATH)) {
       const raw = fs.readFileSync(STORE_PATH, 'utf8');
@@ -59,20 +97,25 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     flushStore();
-  }, 180);
+  }, 250);
 }
 
 function flushStore() {
+  const payload = JSON.stringify(store);
   try {
     const tmp = STORE_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+    fs.writeFileSync(tmp, payload, 'utf8');
     fs.renameSync(tmp, STORE_PATH);
   } catch (err) {
     console.error('[store] Kayıt hatası:', err.message);
   }
+  if (HAS_REMOTE_DB) {
+    saveInFlight = saveInFlight
+      .then(() => redisCmd('SET', STORE_KEY, payload))
+      .catch((err) => console.error('[store] Upstash kayıt hatası:', err.message));
+  }
+  return saveInFlight;
 }
-
-loadStore();
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -1022,6 +1065,11 @@ function saveDataUrl(dataUrl, prefix) {
   const fileName = `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}${ext}`;
   const fullPath = path.join(UPLOAD_DIR, fileName);
   fs.writeFileSync(fullPath, buf);
+  if (HAS_REMOTE_DB) {
+    redisCmd('SET', `ikimiz:file:${fileName}`, dataUrl).catch((err) =>
+      console.error('[upload] Upstash kayıt hatası:', err.message)
+    );
+  }
   return `/uploads/${fileName}`;
 }
 
@@ -1139,20 +1187,41 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, serializeRoomFor(room, role));
   }
 
-  // Uploaded files
+  // Uploaded files (with Upstash Redis fallback if ephemeral disk was wiped)
   if (pathname.startsWith('/uploads/')) {
     const safeName = path.basename(pathname);
     const full = path.join(UPLOAD_DIR, safeName);
-    if (!full.startsWith(UPLOAD_DIR) || !fs.existsSync(full)) {
+    if (!full.startsWith(UPLOAD_DIR)) {
       res.writeHead(404);
       return res.end('Not found');
     }
     const ext = path.extname(safeName).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'public, max-age=86400',
-    });
-    return fs.createReadStream(full).pipe(res);
+    if (fs.existsSync(full)) {
+      res.writeHead(200, {
+        'Content-Type': MIME[ext] || 'application/octet-stream',
+        'Cache-Control': 'public, max-age=86400',
+      });
+      return fs.createReadStream(full).pipe(res);
+    }
+    if (HAS_REMOTE_DB) {
+      try {
+        const dataUrl = await redisCmd('GET', `ikimiz:file:${safeName}`);
+        const match = typeof dataUrl === 'string' && dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
+        if (match) {
+          const buf = Buffer.from(match[2], 'base64');
+          fs.writeFileSync(full, buf);
+          res.writeHead(200, {
+            'Content-Type': MIME[ext] || match[1],
+            'Cache-Control': 'public, max-age=86400',
+          });
+          return res.end(buf);
+        }
+      } catch (err) {
+        console.error('[upload] Upstash okuma hatası:', err.message);
+      }
+    }
+    res.writeHead(404);
+    return res.end('Not found');
   }
 
   // Static files
@@ -1180,13 +1249,16 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-process.on('SIGINT', () => { flushStore(); process.exit(0); });
-process.on('SIGTERM', () => { flushStore(); process.exit(0); });
+process.on('SIGINT', async () => { await flushStore(); process.exit(0); });
+process.on('SIGTERM', async () => { await flushStore(); process.exit(0); });
 
-server.listen(PORT, '0.0.0.0', () => {
-  const ips = getLocalIPs();
-  console.log('\n💜 İkimiz uygulaması çalışıyor!');
-  console.log(`   Yerel adres:   http://localhost:${PORT}`);
-  ips.forEach((ip) => console.log(`   Ağ (Telefon):  http://${ip}:${PORT}`));
-  console.log('');
+loadStore().finally(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    const ips = getLocalIPs();
+    console.log('\n💜 İkimiz uygulaması çalışıyor!');
+    console.log(`   Yerel adres:   http://localhost:${PORT}`);
+    console.log(`   Veritabanı:    ${HAS_REMOTE_DB ? 'Upstash Redis (kalıcı)' : 'Yerel JSON (data/store.json)'}`);
+    ips.forEach((ip) => console.log(`   Ağ (Telefon):  http://${ip}:${PORT}`));
+    console.log('');
+  });
 });
